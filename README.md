@@ -25,14 +25,20 @@ An optional configuration file can be created at:
 
 `S5PLUG/INFO.TXT`
 
+ROKI INFO supports separate overlay positions for the LCD and EVF.
+
 | Setting | Description |
 |---|---|
-| `x` | Horizontal position (`-1` for centered, `0–450` for a fixed position) |
-| `y` | Vertical position (default: `80`) |
+| `lcd_x` | Horizontal LCD position (`-1` for centered, `0–450` for a fixed position) |
+| `lcd_y` | Vertical LCD position (`0–350`, default: `80`) |
+| `evf_x` | Horizontal EVF position (`-1` for centered, `0–450` for a fixed position) |
+| `evf_y` | Vertical EVF position (`0–350`, default: `72`) |
 
 Example:
 
 ```ini
-x=5
-y=80
+lcd_x=5
+lcd_y=80
+evf_x=5
+evf_y=72
 ```
