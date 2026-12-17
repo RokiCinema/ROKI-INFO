@@ -599,7 +599,7 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
        and V-Log is the currently selected Photo Style. */
     for (uint8_t i = 0u; i < DISPLAY_CELLS + 1u; ++i) aria_line[i] = '\0';
     if (aria_look_active() != 0u) {
-        static const char aria_text[] = "ARRI LOGC3 (ARIA)";
+        static const char aria_text[] = "CINE: ARRI LOGC3 (ARIA)";
         for (uint8_t i = 0u; i < sizeof(aria_text) - 1u; ++i) aria_line[i] = aria_text[i];
     }
     draw_fixed_text(osd, x, y, aria_line, DISPLAY_CELLS, 0u, display_index);
