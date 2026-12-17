@@ -297,9 +297,9 @@ static const quality_entry_t QUALITY_MAP[] = {
 /* Remember only pixels actually drawn by this overlay.  The LCD MF frame
  * shares the visible OSD area on some firmware revisions, so never clear a
  * full text band: erase only the glyph pixels written on the previous paint. */
-/* Separate erase history for LCD/EVF and both host ping-pong surfaces.
- * The host paints both surfaces on every callback cycle. */
-static uint8_t g_prev_glyph[2u][2u][6u][DISPLAY_CELLS][FONT_H];
+/* Keep one erase history per physical display, following the proven
+ * ROKITEMP renderer. LCD and EVF retain independent positions and histories. */
+static uint8_t g_prev_glyph[2u][6u][DISPLAY_CELLS][FONT_H];
 
 static const uint8_t *glyph_for_char(char c) {
     static const uint8_t colon_glyph[7] = {0, 4, 4, 0, 4, 4, 0};
@@ -310,10 +310,10 @@ static const uint8_t *glyph_for_char(char c) {
 
 static void draw_fixed_text(const s5p_osd_t *osd, uint16_t x, uint16_t y,
                             const char *text, uint8_t cells, uint8_t row_index,
-                            uint8_t display_index, uint8_t page) {
+                            uint8_t display_index) {
     uint8_t (*history)[DISPLAY_CELLS][FONT_H];
-    if (row_index >= 6u || display_index >= 2u || page >= 2u) return;
-    history = g_prev_glyph[display_index][page];
+    if (row_index >= 6u || display_index >= 2u) return;
+    history = g_prev_glyph[display_index];
 
     for (uint8_t i = 0u; i < cells && i < DISPLAY_CELLS; ++i) {
         char c = (text != 0 && text[i] != '\0') ? text[i] : ' ';
@@ -564,7 +564,6 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
     uint16_t x;
     uint16_t y;
     uint8_t display_index;
-    uint8_t page;
     uint16_t width_px = DISPLAY_CELLS * CELL_W;
     uint16_t line_step = (uint16_t)(FONT_H * FONT_SCALE + 2u);
 
@@ -572,7 +571,6 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
         osd->w == 0u || osd->h == 0u || osd->pitch < osd->w) return;
 
     display_index = (osd->reserved & S5P_OSD_EVF) ? 1u : 0u;
-    page = (osd->reserved & S5P_OSD_SECOND) ? 1u : 0u;
     if (display_index != 0u) {
         x = (g_evf_x < 0) ? (uint16_t)((VIEWPORT_W - width_px) / 2u) : (uint16_t)g_evf_x;
         y = g_evf_y;
@@ -588,11 +586,14 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
         for (uint8_t i = 0u; i < DISPLAY_CELLS; ++i) blank[i] = ' ';
         blank[DISPLAY_CELLS] = '\0';
         for (uint8_t row = 0u; row < 6u; ++row)
-            draw_fixed_text(osd, x, (uint16_t)(y + row * line_step), blank, DISPLAY_CELLS, row, display_index, page);
+            draw_fixed_text(osd, x, (uint16_t)(y + row * line_step), blank, DISPLAY_CELLS, row, display_index);
         return;
     }
 
-    refresh_health();
+    /* Health values are refreshed by on_standby_tick (and REC frames), not
+     * from OSD paint.  The host can paint LCD/EVF ping-pong surfaces in
+     * separate callbacks; sampling here could let the two LCD surfaces draw
+     * different temperature values during the same display cycle. */
 
     /* First row: show ARIA when CineLook slot 0 is enabled for V-Log
        and V-Log is the currently selected Photo Style. */
@@ -601,7 +602,7 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
         static const char aria_text[] = "ARRI LOGC3 (ARIA)";
         for (uint8_t i = 0u; i < sizeof(aria_text) - 1u; ++i) aria_line[i] = aria_text[i];
     }
-    draw_fixed_text(osd, x, y, aria_line, DISPLAY_CELLS, 0u, display_index, page);
+    draw_fixed_text(osd, x, y, aria_line, DISPLAY_CELLS, 0u, display_index);
 
     /* Second row: selected recording format. */
     for (uint8_t i = 0u; i < DISPLAY_CELLS + 1u; ++i) mode_line[i] = '\0';
@@ -620,17 +621,17 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
     }
     /* Keep REC text left-aligned at the same X as all other rows.
        Do not center it: changing format-name length must not move its position. */
-    draw_fixed_text(osd, x, (uint16_t)(y + line_step), mode_line, DISPLAY_CELLS, 1u, display_index, page);
+    draw_fixed_text(osd, x, (uint16_t)(y + line_step), mode_line, DISPLAY_CELLS, 1u, display_index);
 
     format_qid_line(qid_line);
-    draw_fixed_text(osd, x, (uint16_t)(y + 2u * line_step), qid_line, DISPLAY_CELLS, 2u, display_index, page);
+    draw_fixed_text(osd, x, (uint16_t)(y + 2u * line_step), qid_line, DISPLAY_CELLS, 2u, display_index);
 
     format_temp_line(cmos_line, "CMOS:", g_cmos_temp_c10, g_health_valid);
-    draw_fixed_text(osd, x, (uint16_t)(y + 3u * line_step), cmos_line, DISPLAY_CELLS, 3u, display_index, page);
+    draw_fixed_text(osd, x, (uint16_t)(y + 3u * line_step), cmos_line, DISPLAY_CELLS, 3u, display_index);
     format_temp_line(body1_line, "BODY1:", g_body1_temp_c10, g_health_valid);
-    draw_fixed_text(osd, x, (uint16_t)(y + 4u * line_step), body1_line, DISPLAY_CELLS, 4u, display_index, page);
+    draw_fixed_text(osd, x, (uint16_t)(y + 4u * line_step), body1_line, DISPLAY_CELLS, 4u, display_index);
     format_temp_line(body2_line, "BODY2:", g_body2_temp_c10, g_health_valid);
-    draw_fixed_text(osd, x, (uint16_t)(y + 5u * line_step), body2_line, DISPLAY_CELLS, 5u, display_index, page);
+    draw_fixed_text(osd, x, (uint16_t)(y + 5u * line_step), body2_line, DISPLAY_CELLS, 5u, display_index);
 }
 
 int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
@@ -643,11 +644,10 @@ int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
     g_lcd_y = DEFAULT_Y;
     g_evf_y = DEFAULT_EVF_Y;
     for (uint8_t d = 0u; d < 2u; ++d)
-        for (uint8_t p = 0u; p < 2u; ++p)
-            for (uint8_t r = 0u; r < 6u; ++r)
-                for (uint8_t c = 0u; c < DISPLAY_CELLS; ++c)
-                    for (uint8_t yy = 0u; yy < FONT_H; ++yy)
-                        g_prev_glyph[d][p][r][c][yy] = 0u;
+        for (uint8_t r = 0u; r < 6u; ++r)
+            for (uint8_t c = 0u; c < DISPLAY_CELLS; ++c)
+                for (uint8_t yy = 0u; yy < FONT_H; ++yy)
+                    g_prev_glyph[d][r][c][yy] = 0u;
     g_width = g_height = g_qid = 0u;
     g_fps_num = g_fps_den = 0u;
     g_info_valid = 0u;
