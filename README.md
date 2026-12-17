@@ -2,7 +2,7 @@
 
 ROKI INFO is a plugin for [S5 Unlocker](https://github.com/rileydeacon/s5-unlocker). It displays important recording information and camera temperatures directly on the camera's Live View screen.
 
-![ROKI INFO overlay in camera Live View](rokiinfo.jpg)
+![ROKI INFO overlay in camera Live View](rokiinfo-v1.jpg)
 
 ## Features
 
