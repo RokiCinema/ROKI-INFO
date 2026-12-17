@@ -6,8 +6,11 @@
  * The complete INFO overlay is hidden while recording and restored after REC.
  *
  * Optional config: S5PLUG/INFO.TXT
- *   x=-1       (default: centered; set 0..450 for fixed horizontal position)
- *   y=100      (five compact 5x7 px rows by default)
+ *
+ *   lcd_x=5    LCD horizontal position; -1 centers the overlay
+ *   lcd_y=80   LCD vertical position
+ *   evf_x=5    EVF horizontal position; -1 centers the overlay
+ *   evf_y=72   EVF vertical position
  */
 #include "s5p_abi.h"
 
@@ -21,11 +24,23 @@
 #define DISPLAY_CELLS 32u
 #define DEFAULT_X 5
 #define DEFAULT_Y 80
+#define DEFAULT_EVF_Y 72
 #define VIEWPORT_W 360u
 
+/* The v3 host marks the active display and ping-pong surface in reserved.
+ * Keep fallbacks so this source also builds with older SDK header copies. */
+#ifndef S5P_OSD_EVF
+#define S5P_OSD_EVF 1u
+#endif
+#ifndef S5P_OSD_SECOND
+#define S5P_OSD_SECOND 2u
+#endif
+
 static const s5p_host_api_t *g_api;
-static int16_t g_x = DEFAULT_X;
-static uint16_t g_y = DEFAULT_Y;
+static int16_t g_lcd_x = DEFAULT_X;
+static uint16_t g_lcd_y = DEFAULT_Y;
+static int16_t g_evf_x = DEFAULT_X;
+static uint16_t g_evf_y = DEFAULT_EVF_Y;
 static volatile uint16_t g_width;
 static volatile uint16_t g_height;
 static volatile uint16_t g_qid;
@@ -282,7 +297,9 @@ static const quality_entry_t QUALITY_MAP[] = {
 /* Remember only pixels actually drawn by this overlay.  The LCD MF frame
  * shares the visible OSD area on some firmware revisions, so never clear a
  * full text band: erase only the glyph pixels written on the previous paint. */
-static uint8_t g_prev_glyph[6u][DISPLAY_CELLS][FONT_H];
+/* Separate erase history for LCD/EVF and both host ping-pong surfaces.
+ * The host paints both surfaces on every callback cycle. */
+static uint8_t g_prev_glyph[2u][2u][6u][DISPLAY_CELLS][FONT_H];
 
 static const uint8_t *glyph_for_char(char c) {
     static const uint8_t colon_glyph[7] = {0, 4, 4, 0, 4, 4, 0};
@@ -292,8 +309,11 @@ static const uint8_t *glyph_for_char(char c) {
 }
 
 static void draw_fixed_text(const s5p_osd_t *osd, uint16_t x, uint16_t y,
-                            const char *text, uint8_t cells, uint8_t row_index) {
-    if (row_index >= 6u) return;
+                            const char *text, uint8_t cells, uint8_t row_index,
+                            uint8_t display_index, uint8_t page) {
+    uint8_t (*history)[DISPLAY_CELLS][FONT_H];
+    if (row_index >= 6u || display_index >= 2u || page >= 2u) return;
+    history = g_prev_glyph[display_index][page];
 
     for (uint8_t i = 0u; i < cells && i < DISPLAY_CELLS; ++i) {
         char c = (text != 0 && text[i] != '\0') ? text[i] : ' ';
@@ -304,7 +324,7 @@ static void draw_fixed_text(const s5p_osd_t *osd, uint16_t x, uint16_t y,
             uint16_t py = (uint16_t)(y + ry * FONT_SCALE);
             if (py >= osd->h) continue;
             uint8_t *fbrow = osd->fb + (uint32_t)py * osd->pitch;
-            uint8_t old_bits = g_prev_glyph[row_index][i][ry];
+            uint8_t old_bits = history[row_index][i][ry];
             uint8_t new_bits = glyph[ry];
 
             for (uint16_t rx = 0u; rx < FONT_W; ++rx) {
@@ -314,7 +334,7 @@ static void draw_fixed_text(const s5p_osd_t *osd, uint16_t x, uint16_t y,
                 if ((old_bits & bit) != 0u) fbrow[px] = CLUT_TRANS;
                 if ((new_bits & bit) != 0u) fbrow[px] = CLUT_WHITE;
             }
-            g_prev_glyph[row_index][i][ry] = new_bits;
+            history[row_index][i][ry] = new_bits;
         }
     }
 }
@@ -542,14 +562,25 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
     char body1_line[DISPLAY_CELLS + 1u];
     char body2_line[DISPLAY_CELLS + 1u];
     uint16_t x;
+    uint16_t y;
+    uint8_t display_index;
+    uint8_t page;
     uint16_t width_px = DISPLAY_CELLS * CELL_W;
     uint16_t line_step = (uint16_t)(FONT_H * FONT_SCALE + 2u);
 
     if (osd == 0 || osd->fb == 0 || !osd->live_view_clean ||
         osd->w == 0u || osd->h == 0u || osd->pitch < osd->w) return;
 
+    display_index = (osd->reserved & S5P_OSD_EVF) ? 1u : 0u;
+    page = (osd->reserved & S5P_OSD_SECOND) ? 1u : 0u;
+    if (display_index != 0u) {
+        x = (g_evf_x < 0) ? (uint16_t)((VIEWPORT_W - width_px) / 2u) : (uint16_t)g_evf_x;
+        y = g_evf_y;
+    } else {
+        x = (g_lcd_x < 0) ? (uint16_t)((VIEWPORT_W - width_px) / 2u) : (uint16_t)g_lcd_x;
+        y = g_lcd_y;
+    }
     refresh_clip_info(info);
-    x = (g_x < 0) ? (uint16_t)((VIEWPORT_W - width_px) / 2u) : (uint16_t)g_x;
 
     /* Hide all five rows while REC is active. They are redrawn after STOP. */
     if (g_is_recording != 0u) {
@@ -557,7 +588,7 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
         for (uint8_t i = 0u; i < DISPLAY_CELLS; ++i) blank[i] = ' ';
         blank[DISPLAY_CELLS] = '\0';
         for (uint8_t row = 0u; row < 6u; ++row)
-            draw_fixed_text(osd, x, (uint16_t)(g_y + row * line_step), blank, DISPLAY_CELLS, row);
+            draw_fixed_text(osd, x, (uint16_t)(y + row * line_step), blank, DISPLAY_CELLS, row, display_index, page);
         return;
     }
 
@@ -567,10 +598,10 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
        and V-Log is the currently selected Photo Style. */
     for (uint8_t i = 0u; i < DISPLAY_CELLS + 1u; ++i) aria_line[i] = '\0';
     if (aria_look_active() != 0u) {
-        static const char aria_text[] = "CINE: ARIA";
+        static const char aria_text[] = "ARRI LOGC3 (ARIA)";
         for (uint8_t i = 0u; i < sizeof(aria_text) - 1u; ++i) aria_line[i] = aria_text[i];
     }
-    draw_fixed_text(osd, x, g_y, aria_line, DISPLAY_CELLS, 0u);
+    draw_fixed_text(osd, x, y, aria_line, DISPLAY_CELLS, 0u, display_index, page);
 
     /* Second row: selected recording format. */
     for (uint8_t i = 0u; i < DISPLAY_CELLS + 1u; ++i) mode_line[i] = '\0';
@@ -589,17 +620,17 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
     }
     /* Keep REC text left-aligned at the same X as all other rows.
        Do not center it: changing format-name length must not move its position. */
-    draw_fixed_text(osd, x, (uint16_t)(g_y + line_step), mode_line, DISPLAY_CELLS, 1u);
+    draw_fixed_text(osd, x, (uint16_t)(y + line_step), mode_line, DISPLAY_CELLS, 1u, display_index, page);
 
     format_qid_line(qid_line);
-    draw_fixed_text(osd, x, (uint16_t)(g_y + 2u * line_step), qid_line, DISPLAY_CELLS, 2u);
+    draw_fixed_text(osd, x, (uint16_t)(y + 2u * line_step), qid_line, DISPLAY_CELLS, 2u, display_index, page);
 
     format_temp_line(cmos_line, "CMOS:", g_cmos_temp_c10, g_health_valid);
-    draw_fixed_text(osd, x, (uint16_t)(g_y + 3u * line_step), cmos_line, DISPLAY_CELLS, 3u);
+    draw_fixed_text(osd, x, (uint16_t)(y + 3u * line_step), cmos_line, DISPLAY_CELLS, 3u, display_index, page);
     format_temp_line(body1_line, "BODY1:", g_body1_temp_c10, g_health_valid);
-    draw_fixed_text(osd, x, (uint16_t)(g_y + 4u * line_step), body1_line, DISPLAY_CELLS, 4u);
+    draw_fixed_text(osd, x, (uint16_t)(y + 4u * line_step), body1_line, DISPLAY_CELLS, 4u, display_index, page);
     format_temp_line(body2_line, "BODY2:", g_body2_temp_c10, g_health_valid);
-    draw_fixed_text(osd, x, (uint16_t)(g_y + 5u * line_step), body2_line, DISPLAY_CELLS, 5u);
+    draw_fixed_text(osd, x, (uint16_t)(y + 5u * line_step), body2_line, DISPLAY_CELLS, 5u, display_index, page);
 }
 
 int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
@@ -608,8 +639,15 @@ int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
         api->api_minor < S5P_API_MINOR_V11) return S5P_ERR_BAD_ABI;
 
     g_api = api;
-    g_x = DEFAULT_X;
-    g_y = DEFAULT_Y;
+    g_lcd_x = g_evf_x = DEFAULT_X;
+    g_lcd_y = DEFAULT_Y;
+    g_evf_y = DEFAULT_EVF_Y;
+    for (uint8_t d = 0u; d < 2u; ++d)
+        for (uint8_t p = 0u; p < 2u; ++p)
+            for (uint8_t r = 0u; r < 6u; ++r)
+                for (uint8_t c = 0u; c < DISPLAY_CELLS; ++c)
+                    for (uint8_t yy = 0u; yy < FONT_H; ++yy)
+                        g_prev_glyph[d][p][r][c][yy] = 0u;
     g_width = g_height = g_qid = 0u;
     g_fps_num = g_fps_den = 0u;
     g_info_valid = 0u;
@@ -622,10 +660,19 @@ int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
     g_health_ticks = 0u;
 
     if (api->cfg_read_int != 0) {
+        /* Legacy x/y remain the shared fallback; display-specific keys override them. */
         if (api->cfg_read_int("INFO.TXT", "x", &value) == 0 && value >= -1 && value <= 450)
-            g_x = (int16_t)value;
+            g_lcd_x = g_evf_x = (int16_t)value;
         if (api->cfg_read_int("INFO.TXT", "y", &value) == 0 && value >= 0 && value <= 350)
-            g_y = (uint16_t)value;
+            g_lcd_y = g_evf_y = (uint16_t)value;
+        if (api->cfg_read_int("INFO.TXT", "lcd_x", &value) == 0 && value >= -1 && value <= 450)
+            g_lcd_x = (int16_t)value;
+        if (api->cfg_read_int("INFO.TXT", "lcd_y", &value) == 0 && value >= 0 && value <= 350)
+            g_lcd_y = (uint16_t)value;
+        if (api->cfg_read_int("INFO.TXT", "evf_x", &value) == 0 && value >= -1 && value <= 450)
+            g_evf_x = (int16_t)value;
+        if (api->cfg_read_int("INFO.TXT", "evf_y", &value) == 0 && value >= 0 && value <= 350)
+            g_evf_y = (uint16_t)value;
     }
 
     out_hooks->on_standby_tick = info_on_standby_tick;
