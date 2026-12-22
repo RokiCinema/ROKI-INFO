@@ -59,20 +59,19 @@ static uint16_t g_health_ticks;
 /* ARIA uses CineLook slot 0 in the S5 Unlocker v3 camera host.
  * This is the host's reserved slot address; no Unlocker source changes are needed. */
 #define ARIA_CINELOOK_SLOT0_ADDR 0x07EEDF00u
-#define ARIA_PHOTO_STYLE_VLOG 0x0Au
+#define ARIA_PHOTO_STYLE_MY1 30u
 
-/* Recognize ARIA through its active CineLook slot rather than comparing
- * every curve, matrix and HSL parameter. ARIA uses slot 0 with V-Log. */
+// Recognize ARIA through its active CineLook slot. ARIA uses My Photo Style 1 with a V-Log base.
 static uint8_t aria_look_active(void) {
     const volatile s5p_cinelook_t *cl;
     if (g_api == 0 || g_api->api_minor < S5P_API_MINOR_V12 ||
         g_api->get_photo_style == 0 ||
-        g_api->get_photo_style() != ARIA_PHOTO_STYLE_VLOG)
+        g_api->get_photo_style() != ARIA_PHOTO_STYLE_MY1)
         return 0u;
 
     cl = (const volatile s5p_cinelook_t *)(uintptr_t)ARIA_CINELOOK_SLOT0_ADDR;
     if (cl->enable != 1u || cl->slot_idx != 0u ||
-        cl->target_style != ARIA_PHOTO_STYLE_VLOG)
+        cl->target_style != ARIA_PHOTO_STYLE_MY1)
         return 0u;
 
     return 1u;
@@ -595,8 +594,7 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
      * separate callbacks; sampling here could let the two LCD surfaces draw
      * different temperature values during the same display cycle. */
 
-    /* First row: show ARIA when CineLook slot 0 is enabled for V-Log
-       and V-Log is the currently selected Photo Style. */
+    // First row: show ARIA when CineLook slot 0 is enabled for My Photo Style 1.
     for (uint8_t i = 0u; i < DISPLAY_CELLS + 1u; ++i) aria_line[i] = '\0';
     if (aria_look_active() != 0u) {
         static const char aria_text[] = "CINE: ARRI LOGC3 (ARIA)";
