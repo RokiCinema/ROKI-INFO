@@ -47,6 +47,7 @@ static volatile uint16_t g_qid;
 static volatile uint32_t g_fps_num;
 static volatile uint32_t g_fps_den;
 static volatile uint8_t g_info_valid;
+static volatile uint8_t g_look_active;
 static volatile uint8_t g_is_recording;
 static volatile int16_t g_cmos_temp_c10;
 static volatile int16_t g_body1_temp_c10;
@@ -296,15 +297,22 @@ static const quality_entry_t QUALITY_MAP[] = {
 /* Remember only pixels actually drawn by this overlay.  The LCD MF frame
  * shares the visible OSD area on some firmware revisions, so never clear a
  * full text band: erase only the glyph pixels written on the previous paint. */
-/* One erase history per ping-pong surface.  The host paints both surfaces on
- * every redraw (S5P_OSD_SECOND marks the second one) and each keeps its own
- * pixels.  LCD and EVF layouts share these two surfaces, so the position that
- * was last drawn is remembered per surface as well. */
-#define OSD_PAGES 2u
-#define ROWS 6u
+/* The host exposes exactly four OSD surfaces: LCD/EVF x first/second
+ * ping-pong buffer.  Select history from those explicit host flags rather than
+ * maintaining an LRU table of framebuffer addresses.  The LRU approach can
+ * recycle a history while the other ping-pong surface is still in use, causing
+ * stale glyph erasure and intermittent doubled/flickering text. */
+#define OSD_PAGES 4u
+#define ROWS 7u
 static uint8_t g_prev_glyph[OSD_PAGES][ROWS][DISPLAY_CELLS][FONT_H];
 static uint16_t g_prev_x[OSD_PAGES];
 static uint16_t g_prev_y[OSD_PAGES];
+
+static uint8_t page_for_osd(const s5p_osd_t *osd) {
+    uint8_t page = (osd->reserved & S5P_OSD_EVF) ? 2u : 0u;
+    if ((osd->reserved & S5P_OSD_SECOND) != 0u) ++page;
+    return page;
+}
 
 static const uint8_t *glyph_for_char(char c) {
     static const uint8_t colon_glyph[7] = {0, 4, 4, 0, 4, 4, 0};
@@ -472,6 +480,18 @@ static void format_qid_line(char out[DISPLAY_CELLS + 1u]) {
     out[pos] = '\0';
 }
 
+/* Show LOOK ACTIVE only after the core confirms that the live-view LUT
+ * stage actually replaced its stock table with the selected ROKI LOOK. */
+static void format_look_line(char out[DISPLAY_CELLS + 1u]) {
+    static const char active[] = "LOOK ACTIVE";
+    for (uint8_t i = 0u; i < DISPLAY_CELLS + 1u; ++i) out[i] = ' ';
+    if (g_look_active != 0u) {
+        for (uint8_t i = 0u; active[i] != '\0' && i < DISPLAY_CELLS; ++i)
+            out[i] = active[i];
+    }
+    out[DISPLAY_CELLS] = '\0';
+}
+
 static void format_temp_line(char out[DISPLAY_CELLS + 1u], const char *label,
                               int16_t value, uint8_t valid) {
     uint8_t pos = 0u;
@@ -527,6 +547,9 @@ static void format_quality(char out[DISPLAY_CELLS + 1u], uint16_t qid) {
     }
 }
 
+static volatile uint8_t g_look_candidate;
+static volatile uint8_t g_look_candidate_count;
+
 /* The SDK's own synchro example obtains the live values through the host
  * get_clip_info() service. Do that explicitly instead of assuming the
  * callback's info argument is populated in every callback context. */
@@ -542,6 +565,19 @@ static void refresh_clip_info(const s5p_clip_info_t *callback_info) {
     g_height = callback_info->height;
     g_fps_num = callback_info->fps_num;
     g_fps_den = callback_info->fps_den;
+    /* Use the single clip-info snapshot supplied to this callback for LOOK.
+     * Do not issue a second get_clip_info() read here: separate reads can
+     * disagree while the host rebuilds the live-view LUT state. */
+    {
+        uint8_t sample = ((callback_info->reserved & S5P_CLIP_FLAG_LOOK_ACTIVE) != 0u) ? 1u : 0u;
+        if (sample == g_look_candidate) {
+            if (g_look_candidate_count < 3u) ++g_look_candidate_count;
+        } else {
+            g_look_candidate = sample;
+            g_look_candidate_count = 1u;
+        }
+        if (g_look_candidate_count >= 3u) g_look_active = sample;
+    }
     /* Recording state is latched by the REC lifecycle hooks, not polled here.
      * get_clip_info() may briefly report stale/inconsistent values during REC. */
     g_info_valid = (callback_info->qid != 0u ||
@@ -579,6 +615,7 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
     char cmos_line[DISPLAY_CELLS + 1u];
     char body1_line[DISPLAY_CELLS + 1u];
     char body2_line[DISPLAY_CELLS + 1u];
+    char look_line[DISPLAY_CELLS + 1u];
     uint16_t x;
     uint16_t y;
     uint8_t page;
@@ -588,7 +625,7 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
     if (osd == 0 || osd->fb == 0 || !osd->live_view_clean ||
         osd->w == 0u || osd->h == 0u || osd->pitch < osd->w) return;
 
-    page = (osd->reserved & S5P_OSD_SECOND) ? 1u : 0u;
+    page = page_for_osd(osd);
     if ((osd->reserved & S5P_OSD_EVF) != 0u) {
         x = (g_evf_x < 0) ? (uint16_t)((VIEWPORT_W - width_px) / 2u) : (uint16_t)g_evf_x;
         y = g_evf_y;
@@ -604,7 +641,7 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
         char blank[DISPLAY_CELLS + 1u];
         for (uint8_t i = 0u; i < DISPLAY_CELLS; ++i) blank[i] = ' ';
         blank[DISPLAY_CELLS] = '\0';
-        for (uint8_t row = 0u; row < 6u; ++row)
+        for (uint8_t row = 0u; row < ROWS; ++row)
             draw_fixed_text(osd, x, (uint16_t)(y + row * line_step), blank, DISPLAY_CELLS, row, page);
         return;
     }
@@ -650,6 +687,10 @@ static void info_on_osd_paint(const s5p_osd_t *osd, const s5p_clip_info_t *info)
     draw_fixed_text(osd, x, (uint16_t)(y + 4u * line_step), body1_line, DISPLAY_CELLS, 4u, page);
     format_temp_line(body2_line, "BODY2:", g_body2_temp_c10, g_health_valid);
     draw_fixed_text(osd, x, (uint16_t)(y + 5u * line_step), body2_line, DISPLAY_CELLS, 5u, page);
+
+    /* Last row: selected custom LOOK slot, when one is selected. */
+    format_look_line(look_line);
+    draw_fixed_text(osd, x, (uint16_t)(y + 6u * line_step), look_line, DISPLAY_CELLS, 6u, page);
 }
 
 int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
@@ -671,6 +712,9 @@ int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
     g_width = g_height = g_qid = 0u;
     g_fps_num = g_fps_den = 0u;
     g_info_valid = 0u;
+    g_look_active = 0u;
+    g_look_candidate = 0u;
+    g_look_candidate_count = 0u;
     g_is_recording = 0u;
     g_cmos_temp_c10 = 0;
     g_body1_temp_c10 = 0;
